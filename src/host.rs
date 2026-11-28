@@ -20,6 +20,10 @@ const HOST_BANDWIDTH_THROTTLE_INTERVAL: u32 = 1000;
 const HOST_DEFAULT_MAXIMUM_PACKET_SIZE: usize = 32 * 1024 * 1024;
 const HOST_DEFAULT_MAXIMUM_WAITING_DATA: usize = 32 * 1024 * 1024;
 
+/// Filter for inbound UDP datagrams, called with the sender's address and the
+/// raw datagram. Returning `false` drops the datagram.
+pub type PacketFilter = Box<dyn Fn(SocketAddr, &[u8]) -> bool + Send>;
+
 /// Events returned by [`Host::service()`].
 #[derive(Debug, Clone)]
 #[must_use]
@@ -80,6 +84,8 @@ pub struct Host {
     recalculate_bandwidth_limits: bool,
     /// Compressor.
     compressor: Option<Box<dyn Compressor>>,
+    /// Optional pre-decode packet filter invoked with `(peer_addr, raw_datagram)`.
+    packet_filter: Option<PacketFilter>,
     /// Statistics.
     total_sent_data: u64,
     total_sent_packets: u64,
@@ -145,6 +151,7 @@ impl Host {
             bandwidth_throttle_epoch: 0,
             recalculate_bandwidth_limits: false,
             compressor: None,
+            packet_filter: None,
             total_sent_data: 0,
             total_sent_packets: 0,
             total_received_data: 0,
@@ -188,6 +195,13 @@ impl Host {
     /// Set a packet compressor.
     pub fn set_compressor(&mut self, compressor: Option<Box<dyn Compressor>>) {
         self.compressor = compressor;
+    }
+
+    /// Set a pre-decode filter for inbound UDP datagrams. Datagrams for which
+    /// the filter returns `false` are dropped before decoding or peer-slot
+    /// allocation.
+    pub fn set_packet_filter(&mut self, filter: Option<PacketFilter>) {
+        self.packet_filter = filter;
     }
 
     /// Set bandwidth limits.
@@ -405,6 +419,12 @@ impl Host {
         received_len: usize,
         addr: SocketAddr,
     ) -> Result<(), Error> {
+        if let Some(ref filter) = self.packet_filter
+            && !filter(addr, &self.recv_buffer[..received_len])
+        {
+            return Ok(());
+        }
+
         if received_len < 2 {
             return Ok(());
         }
