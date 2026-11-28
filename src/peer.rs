@@ -150,7 +150,10 @@ pub struct Peer {
 
     // Event data for connect/disconnect events.
     pub(crate) event_data: u32,
+    /// Bytes currently held in `self.channels` incoming reliable/unreliable queues.
     pub(crate) total_waiting_data: usize,
+    /// Bytes currently held in `Host::pending_events` for this peer.
+    pub(crate) pending_event_bytes: usize,
 
     // Dispatch flags.
     pub(crate) needs_dispatch: bool,
@@ -213,6 +216,7 @@ impl Peer {
             unsequenced_window: [0; UNSEQUENCED_WINDOW_SIZE / 32],
             event_data: 0,
             total_waiting_data: 0,
+            pending_event_bytes: 0,
             needs_dispatch: false,
             continue_sending: false,
         }
@@ -740,9 +744,17 @@ impl Peer {
             || !self.acknowledgements.is_empty()
     }
 
+    /// Total incoming bytes buffered for this peer across channel queues and
+    /// undispatched receive events.
+    pub(crate) fn waiting_bytes(&self) -> usize {
+        self.total_waiting_data
+            .saturating_add(self.pending_event_bytes)
+    }
+
     /// Initialize channels for this peer.
     pub(crate) fn setup_channels(&mut self, channel_count: usize) {
         self.channels.clear();
+        self.total_waiting_data = 0;
         for _ in 0..channel_count {
             self.channels.push(Channel::default());
         }

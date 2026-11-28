@@ -200,6 +200,17 @@ impl Host {
         self.packet_filter = filter;
     }
 
+    /// Set the maximum reassembled packet size accepted from a peer.
+    pub fn set_maximum_packet_size(&mut self, max_size: usize) {
+        self.maximum_packet_size = max_size;
+    }
+
+    /// Set the maximum total bytes held across in-flight fragment reassembly
+    /// buffers for a peer.
+    pub fn set_maximum_waiting_data(&mut self, max_bytes: usize) {
+        self.maximum_waiting_data = max_bytes;
+    }
+
     /// Set bandwidth limits.
     pub fn set_bandwidth_limit(&mut self, incoming: u32, outgoing: u32) {
         self.incoming_bandwidth = incoming;
@@ -571,6 +582,7 @@ impl Host {
             return Ok(());
         }
 
+        let mut should_ack = true;
         match command {
             Command::Acknowledge {
                 received_reliable_sequence_number,
@@ -606,7 +618,7 @@ impl Host {
                 data,
             } => {
                 if let Some(idx) = peer_idx {
-                    self.handle_send_reliable(idx, cmd_header, data)?;
+                    should_ack = self.handle_send_reliable(idx, cmd_header, data)?;
                 }
             }
             Command::SendUnreliable {
@@ -628,7 +640,7 @@ impl Host {
                 data,
             } => {
                 if let Some(idx) = peer_idx {
-                    self.handle_send_fragment(
+                    should_ack = self.handle_send_fragment(
                         idx,
                         cmd_header,
                         start_sequence_number,
@@ -699,16 +711,18 @@ impl Host {
             }
         }
 
-        // Queue acknowledgment if the command requires it.
+        // Queue acknowledgment if the command was accepted and requires it.
         // sent_time is guaranteed to be Some here (validated above).
-        if cmd_header.needs_acknowledge()
-            && let Some(idx) = peer_idx {
-                self.peers[idx].queue_acknowledgement(
-                    cmd_header.channel_id,
-                    cmd_header.reliable_sequence_number,
-                    sent_time.unwrap(),
-                );
-            }
+        if should_ack
+            && cmd_header.needs_acknowledge()
+            && let Some(idx) = peer_idx
+        {
+            self.peers[idx].queue_acknowledgement(
+                cmd_header.channel_id,
+                cmd_header.reliable_sequence_number,
+                sent_time.unwrap(),
+            );
+        }
 
         Ok(())
     }
@@ -930,7 +944,17 @@ impl Host {
 
         // Channel count may have been adjusted.
         if channel_count < peer.channels.len() {
-            peer.channels.truncate(channel_count);
+            let mut freed = 0usize;
+            for ch in peer.channels.drain(channel_count..) {
+                for cmd in ch
+                    .incoming_reliable_commands
+                    .iter()
+                    .chain(ch.incoming_unreliable_commands.iter())
+                {
+                    freed = freed.saturating_add(incoming_command_bytes(cmd));
+                }
+            }
+            peer.total_waiting_data = peer.total_waiting_data.saturating_sub(freed);
         } else {
             while peer.channels.len() < channel_count {
                 peer.channels.push(Channel::default());
@@ -1078,115 +1102,147 @@ impl Host {
         self.dispatch_queue.push(peer_idx);
     }
 
-    /// Handle reliable data.
+    /// Handle reliable data. Returns `true` if the command should be acknowledged
+    /// and `false` if dropped for backpressure or invalid bounds.
     fn handle_send_reliable(
         &mut self,
         peer_idx: usize,
         cmd_header: &CommandHeader,
         data: Vec<u8>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        let in_order_limit = self.in_order_waiting_limit();
         let peer = &mut self.peers[peer_idx];
         if peer.state != PeerState::Connected && peer.state != PeerState::DisconnectLater {
-            return Ok(());
+            return Ok(false);
         }
 
         let channel_id = cmd_header.channel_id;
         if channel_id as usize >= peer.channels.len() {
-            return Ok(());
+            return Ok(false);
         }
 
         let reliable_seq = cmd_header.reliable_sequence_number;
-
-        // Check if this is a duplicate or out-of-window.
-        let channel = &mut peer.channels[channel_id as usize];
-        let expected = channel.incoming_reliable_sequence_number.wrapping_add(1);
-
-        // Reject already-delivered or out-of-window sequence numbers.
-        let diff = reliable_seq.wrapping_sub(channel.incoming_reliable_sequence_number);
-        if diff == 0 || diff >= crate::channel::PEER_RELIABLE_WINDOW_SIZE {
-            return Ok(());
+        if data.len() > self.maximum_packet_size {
+            return Ok(false);
         }
 
-        // Reject duplicates already in the buffer.
-        if channel
+        let needed = INCOMING_ENTRY_OVERHEAD.saturating_add(data.len());
+        let expected = peer.channels[channel_id as usize]
+            .incoming_reliable_sequence_number
+            .wrapping_add(1);
+
+        // Reject already-delivered or out-of-window sequence numbers.
+        let diff = reliable_seq.wrapping_sub(
+            peer.channels[channel_id as usize].incoming_reliable_sequence_number,
+        );
+        if diff == 0 || diff >= 0x8000 {
+            // Already delivered (including earlier pipelined packets); re-ACK
+            // so the sender stops retransmitting when an ACK was lost.
+            return Ok(true);
+        }
+        if diff >= crate::channel::PEER_RELIABLE_WINDOW_SIZE {
+            return Ok(false);
+        }
+
+        // Reject duplicates already in the buffer (re-ACK so the sender stops retransmitting).
+        if peer.channels[channel_id as usize]
             .incoming_reliable_commands
             .iter()
             .any(|c| c.reliable_sequence_number == reliable_seq)
         {
-            return Ok(());
+            return Ok(true);
         }
 
         // Simple in-order check — if the sequence number matches what we expect, dispatch.
         if reliable_seq != expected {
-            // Out of order; for simplicity, queue and dispatch when the gap is filled.
-            // For now, just buffer it.
-            channel
+            if peer.waiting_bytes().saturating_add(needed) > self.maximum_waiting_data {
+                // Do not ACK so the sender retransmits once buffered data drains.
+                return Ok(false);
+            }
+            // Out of order; queue and dispatch when the gap is filled.
+            let cmd = IncomingCommand {
+                reliable_sequence_number: reliable_seq,
+                unreliable_sequence_number: 0,
+                packet: Some(Packet::new(&data, PacketMode::ReliableSequenced)),
+                fragment: None,
+                fragment_count: 0,
+            };
+            peer.total_waiting_data = peer
+                .total_waiting_data
+                .saturating_add(incoming_command_bytes(&cmd));
+            peer.channels[channel_id as usize]
                 .incoming_reliable_commands
-                .push_back(IncomingCommand {
-                    reliable_sequence_number: reliable_seq,
-                    unreliable_sequence_number: 0,
-                    packet: Some(Packet::new(&data, PacketMode::ReliableSequenced)),
-                    fragment: None,
-                    fragment_count: 0,
-                });
-            return Ok(());
+                .push_back(cmd);
+            return Ok(true);
         }
 
-        channel.incoming_reliable_sequence_number = reliable_seq;
+        // An in-order packet may unblock buffered out-of-order packets; check
+        // both `pending_event_bytes` and the peer-wide in-order ceiling before
+        // advancing `incoming_reliable_sequence_number`.
+        if peer.pending_event_bytes.saturating_add(needed) > self.maximum_waiting_data
+            || peer.waiting_bytes().saturating_add(needed) > in_order_limit
+        {
+            return Ok(false);
+        }
 
-        // Dispatch the packet.
+        peer.channels[channel_id as usize].incoming_reliable_sequence_number = reliable_seq;
+
+        // Dispatch directly so an in-order reliable packet is never dropped
+        // after advancing the channel sequence number.
         let packet = Packet::new(&data, PacketMode::ReliableSequenced);
-        self.queue_receive_event(peer_idx, channel_id, packet);
+        self.push_receive_event(peer_idx, channel_id, packet);
 
         // Check if any buffered commands can now be dispatched.
         self.dispatch_buffered_reliable(peer_idx, channel_id);
 
-        Ok(())
+        Ok(true)
     }
 
     /// Check and dispatch buffered reliable commands that are now in order.
     fn dispatch_buffered_reliable(&mut self, peer_idx: usize, channel_id: u8) {
-        let peer = &mut self.peers[peer_idx];
-        let channel = &mut peer.channels[channel_id as usize];
-
-        // Collect packets to dispatch after the loop so we don't re-push into the
-        // same command queue and cause an infinite loop.
         let mut to_dispatch: Vec<Packet> = Vec::new();
+        let mut freed = 0usize;
 
-        loop {
-            let next_expected = channel.incoming_reliable_sequence_number.wrapping_add(1);
-            let pos = channel
-                .incoming_reliable_commands
-                .iter()
-                .position(|cmd| cmd.reliable_sequence_number == next_expected);
+        {
+            let peer = &mut self.peers[peer_idx];
+            let channel = &mut peer.channels[channel_id as usize];
 
-            if let Some(pos) = pos {
-                let cmd = channel.incoming_reliable_commands.remove(pos).unwrap();
-                channel.incoming_reliable_sequence_number = cmd.reliable_sequence_number;
+            loop {
+                let next_expected = channel.incoming_reliable_sequence_number.wrapping_add(1);
+                // Match only completed packets; an in-progress fragment reassembly
+                // (`fragment.is_some()`) must remain queued until all its fragments
+                // arrive and replace it with a completed packet.
+                let pos = channel.incoming_reliable_commands.iter().position(|cmd| {
+                    cmd.reliable_sequence_number == next_expected && cmd.fragment.is_none()
+                });
 
-                // C ENet: if the command was reassembled from fragments, advance
-                // the sequence number by fragment_count - 1 (each fragment used a
-                // unique reliable sequence number on the wire).
-                if cmd.fragment_count > 1 {
-                    channel.incoming_reliable_sequence_number = channel
-                        .incoming_reliable_sequence_number
-                        .wrapping_add((cmd.fragment_count - 1) as u16);
+                if let Some(pos) = pos {
+                    let cmd = channel.incoming_reliable_commands.remove(pos).unwrap();
+                    freed = freed.saturating_add(incoming_command_bytes(&cmd));
+                    channel.incoming_reliable_sequence_number = cmd.reliable_sequence_number;
+
+                    // C ENet: if the command was reassembled from fragments, advance
+                    // the sequence number by fragment_count - 1 (each fragment used a
+                    // unique reliable sequence number on the wire).
+                    if cmd.fragment_count > 1 {
+                        channel.incoming_reliable_sequence_number = channel
+                            .incoming_reliable_sequence_number
+                            .wrapping_add((cmd.fragment_count - 1) as u16);
+                    }
+
+                    if let Some(packet) = cmd.packet {
+                        to_dispatch.push(packet);
+                    }
+                } else {
+                    break;
                 }
-
-                if let Some(packet) = cmd.packet {
-                    to_dispatch.push(packet);
-                }
-            } else {
-                break;
             }
+
+            peer.total_waiting_data = peer.total_waiting_data.saturating_sub(freed);
         }
 
         for packet in to_dispatch {
-            self.pending_events.push_back(Event::Receive {
-                peer_id: PeerId(peer_idx),
-                channel_id,
-                packet,
-            });
+            self.push_receive_event(peer_idx, channel_id, packet);
         }
     }
 
@@ -1223,7 +1279,8 @@ impl Host {
         Ok(())
     }
 
-    /// Handle fragment (reliable).
+    /// Handle fragment (reliable). Returns `true` if the command should be
+    /// acknowledged and `false` if dropped for backpressure or invalid bounds.
     #[allow(clippy::too_many_arguments)]
     fn handle_send_fragment(
         &mut self,
@@ -1235,95 +1292,139 @@ impl Host {
         total_length: u32,
         fragment_offset: u32,
         data: &[u8],
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        let in_order_limit = self.in_order_waiting_limit();
         let peer = &mut self.peers[peer_idx];
         if peer.state != PeerState::Connected && peer.state != PeerState::DisconnectLater {
-            return Ok(());
+            return Ok(false);
         }
 
         let channel_id = cmd_header.channel_id;
         if channel_id as usize >= peer.channels.len() {
-            return Ok(());
+            return Ok(false);
         }
 
         if fragment_count == 0
             || fragment_count > protocol::PROTOCOL_MAXIMUM_FRAGMENT_COUNT
+            || fragment_count > total_length
             || fragment_number >= fragment_count
             || total_length as usize > self.maximum_packet_size
             || fragment_offset >= total_length
+            || u32::try_from(data.len())
+                .ok()
+                .and_then(|len| fragment_offset.checked_add(len))
+                .is_none_or(|end| end > total_length)
         {
-            return Ok(());
+            return Ok(false);
         }
 
-        let channel = &mut peer.channels[channel_id as usize];
+        let peer_waiting = peer.waiting_bytes();
+        let expected = peer.channels[channel_id as usize]
+            .incoming_reliable_sequence_number
+            .wrapping_add(1);
 
         // Reject fragments with a start_seq that is behind what we've already
-        // delivered (duplicate/stale) or too far ahead (outside the 16-bit
-        // half-window). This prevents a remote peer from exhausting memory by
-        // opening many reassembly buffers with arbitrary sequence numbers.
-        let diff = start_seq.wrapping_sub(channel.incoming_reliable_sequence_number);
-        if diff == 0 || diff > 0x7FFF {
-            return Ok(()); // already delivered or stale
+        // delivered (duplicate/stale) or outside the reliable window.
+        let diff = start_seq.wrapping_sub(
+            peer.channels[channel_id as usize].incoming_reliable_sequence_number,
+        );
+        if diff == 0 || diff >= 0x8000 {
+            // Already delivered (including fragments of a completed multi-fragment
+            // packet whose incoming_reliable_sequence_number advanced past start_seq);
+            // re-ACK so the sender stops retransmitting.
+            return Ok(true);
+        }
+        if diff >= crate::channel::PEER_RELIABLE_WINDOW_SIZE {
+            return Ok(false); // out of window
+        }
+
+        // Reject duplicates whose reassembly already completed and is waiting
+        // in `incoming_reliable_commands` (re-ACK so the sender stops retransmitting).
+        if peer.channels[channel_id as usize]
+            .incoming_reliable_commands
+            .iter()
+            .any(|cmd| cmd.reliable_sequence_number == start_seq && cmd.fragment.is_none())
+        {
+            return Ok(true);
         }
 
         // Find or create the incoming fragment command.
-        let existing_pos = channel
+        let existing_pos = peer.channels[channel_id as usize]
             .incoming_reliable_commands
             .iter()
             .position(|cmd| cmd.reliable_sequence_number == start_seq && cmd.fragment.is_some());
 
         let cmd_idx = if let Some(pos) = existing_pos {
             // Validate consistency: fragment_count and total_length must match.
-            let frag = channel.incoming_reliable_commands[pos]
+            let frag = peer.channels[channel_id as usize].incoming_reliable_commands[pos]
                 .fragment
                 .as_ref()
                 .unwrap();
             if frag.fragment_count != fragment_count || frag.total_length != total_length {
-                return Ok(());
+                return Ok(false);
             }
             pos
         } else {
-            // Cap concurrent fragment reassemblies to prevent memory exhaustion.
+            // Cap concurrent fragment reassemblies and total in-flight waiting
+            // memory across all channels on this peer.
             const MAX_CONCURRENT_REASSEMBLIES: usize = 32;
-            let active = channel
+            let active = peer.channels[channel_id as usize]
                 .incoming_reliable_commands
                 .iter()
                 .filter(|cmd| cmd.fragment.is_some())
                 .count();
             if active >= MAX_CONCURRENT_REASSEMBLIES {
-                return Ok(());
+                return Ok(false);
+            }
+
+            let bitmap_size = fragment_count.div_ceil(32) as usize;
+            let needed = INCOMING_ENTRY_OVERHEAD
+                .saturating_add(total_length as usize)
+                .saturating_add(bitmap_size.saturating_mul(4));
+            let limit = if start_seq == expected {
+                // Allow a single in-order gap-filler fragment across the peer
+                // even when out-of-order buffers are full, while bounding total
+                // memory across all channels to `in_order_limit`.
+                in_order_limit
+            } else {
+                self.maximum_waiting_data
+            };
+            if peer_waiting.saturating_add(needed) > limit {
+                return Ok(false);
             }
 
             // Create new fragment reassembly state.
-            let bitmap_size = fragment_count.div_ceil(32) as usize;
-            channel
-                .incoming_reliable_commands
-                .push_back(IncomingCommand {
+            let new_cmd = IncomingCommand {
+                reliable_sequence_number: start_seq,
+                unreliable_sequence_number: 0,
+                packet: None,
+                fragment: Some(IncomingFragment {
+                    fragment_count,
+                    fragments_remaining: fragment_count,
+                    fragment_bitmap: vec![0u32; bitmap_size],
+                    data: vec![0u8; total_length as usize],
+                    total_length,
                     reliable_sequence_number: start_seq,
-                    unreliable_sequence_number: 0,
-                    packet: None,
-                    fragment: Some(IncomingFragment {
-                        fragment_count,
-                        fragments_remaining: fragment_count,
-                        fragment_bitmap: vec![0u32; bitmap_size],
-                        data: vec![0u8; total_length as usize],
-                        total_length,
-                        reliable_sequence_number: start_seq,
-                        created_at: self.service_time,
-                    }),
-                    fragment_count: 0,
-                });
+                    created_at: self.service_time,
+                }),
+                fragment_count: 0,
+            };
+            peer.total_waiting_data = peer
+                .total_waiting_data
+                .saturating_add(incoming_command_bytes(&new_cmd));
+            let channel = &mut peer.channels[channel_id as usize];
+            channel.incoming_reliable_commands.push_back(new_cmd);
             channel.incoming_reliable_commands.len() - 1
         };
 
-        let cmd = &mut channel.incoming_reliable_commands[cmd_idx];
+        let cmd = &mut peer.channels[channel_id as usize].incoming_reliable_commands[cmd_idx];
         let fragment = cmd.fragment.as_mut().unwrap();
 
         // Check if this fragment was already received.
         let bitmap_idx = (fragment_number / 32) as usize;
         let bit_mask = 1u32 << (fragment_number % 32);
         if fragment.fragment_bitmap[bitmap_idx] & bit_mask != 0 {
-            return Ok(()); // duplicate
+            return Ok(true); // duplicate; re-ACK
         }
 
         // Mark fragment as received.
@@ -1334,7 +1435,7 @@ impl Host {
         let start = fragment_offset as usize;
         let end = start + data.len();
         if end > fragment.data.len() {
-            return Ok(());
+            return Ok(false);
         }
         fragment.data[start..end].copy_from_slice(data);
 
@@ -1344,30 +1445,37 @@ impl Host {
             let seq = fragment.reliable_sequence_number;
             let frag_count = fragment.fragment_count;
 
-            // Remove the fragment entry.
-            channel.incoming_reliable_commands.remove(cmd_idx);
-
-            // Queue the reassembled packet as a regular incoming reliable command so
-            // that dispatch_buffered_reliable can deliver it in-order along with any
-            // other buffered commands.
-            channel
+            // Remove the fragment entry and replace it with the completed packet.
+            let old_cmd = peer.channels[channel_id as usize]
                 .incoming_reliable_commands
-                .push_back(IncomingCommand {
-                    reliable_sequence_number: seq,
-                    unreliable_sequence_number: 0,
-                    packet: Some(Packet::new(
-                        &reassembled_data,
-                        PacketMode::ReliableSequenced,
-                    )),
-                    fragment: None,
-                    fragment_count: frag_count,
-                });
+                .remove(cmd_idx)
+                .unwrap();
+            peer.total_waiting_data = peer
+                .total_waiting_data
+                .saturating_sub(incoming_command_bytes(&old_cmd));
+
+            let completed = IncomingCommand {
+                reliable_sequence_number: seq,
+                unreliable_sequence_number: 0,
+                packet: Some(Packet::new(
+                    &reassembled_data,
+                    PacketMode::ReliableSequenced,
+                )),
+                fragment: None,
+                fragment_count: frag_count,
+            };
+            peer.total_waiting_data = peer
+                .total_waiting_data
+                .saturating_add(incoming_command_bytes(&completed));
+            peer.channels[channel_id as usize]
+                .incoming_reliable_commands
+                .push_back(completed);
 
             // Dispatch any in-order commands starting from the current sequence.
             self.dispatch_buffered_reliable(peer_idx, channel_id);
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Handle unreliable fragment.
@@ -1396,9 +1504,14 @@ impl Host {
 
         if fragment_count == 0
             || fragment_count > protocol::PROTOCOL_MAXIMUM_FRAGMENT_COUNT
+            || fragment_count > total_length
             || fragment_number >= fragment_count
             || total_length as usize > self.maximum_packet_size
             || fragment_offset >= total_length
+            || u32::try_from(data.len())
+                .ok()
+                .and_then(|len| fragment_offset.checked_add(len))
+                .is_none_or(|end| end > total_length)
         {
             return Ok(());
         }
@@ -1429,8 +1542,9 @@ impl Host {
         } else {
             // Remove stale incomplete unreliable fragment entries with older
             // sequence numbers — they will never complete.
+            let mut freed = 0usize;
             channel.incoming_unreliable_commands.retain(|cmd| {
-                if cmd.fragment.is_some() {
+                let keep = if cmd.fragment.is_some() {
                     // Keep entries that are the same seq or newer than start_seq.
                     // An entry is "older" when start_seq is ahead of it in
                     // wrapping sequence space (diff > 0 and diff <= 0x7FFF).
@@ -1438,12 +1552,18 @@ impl Host {
                     diff == 0 || diff > 0x7FFF
                 } else {
                     true
+                };
+                if !keep {
+                    freed = freed.saturating_add(incoming_command_bytes(cmd));
                 }
+                keep
             });
+            peer.total_waiting_data = peer.total_waiting_data.saturating_sub(freed);
 
-            // Cap concurrent fragment reassemblies to prevent memory exhaustion.
+            // Cap concurrent fragment reassemblies and total in-flight fragment
+            // memory across all channels on this peer.
             const MAX_CONCURRENT_REASSEMBLIES: usize = 32;
-            let active = channel
+            let active = peer.channels[channel_id as usize]
                 .incoming_unreliable_commands
                 .iter()
                 .filter(|cmd| cmd.fragment.is_some())
@@ -1453,27 +1573,40 @@ impl Host {
             }
 
             let bitmap_size = fragment_count.div_ceil(32) as usize;
-            channel
+            let needed = INCOMING_ENTRY_OVERHEAD
+                .saturating_add(total_length as usize)
+                .saturating_add(bitmap_size.saturating_mul(4));
+            if peer.waiting_bytes().saturating_add(needed) > self.maximum_waiting_data {
+                return Ok(());
+            }
+            let new_cmd = IncomingCommand {
+                reliable_sequence_number: 0,
+                unreliable_sequence_number: start_seq,
+                packet: None,
+                fragment: Some(IncomingFragment {
+                    fragment_count,
+                    fragments_remaining: fragment_count,
+                    fragment_bitmap: vec![0u32; bitmap_size],
+                    data: vec![0u8; total_length as usize],
+                    total_length,
+                    reliable_sequence_number: start_seq,
+                    created_at: self.service_time,
+                }),
+                fragment_count: 0,
+            };
+            peer.total_waiting_data = peer
+                .total_waiting_data
+                .saturating_add(incoming_command_bytes(&new_cmd));
+            peer.channels[channel_id as usize]
                 .incoming_unreliable_commands
-                .push_back(IncomingCommand {
-                    reliable_sequence_number: 0,
-                    unreliable_sequence_number: start_seq,
-                    packet: None,
-                    fragment: Some(IncomingFragment {
-                        fragment_count,
-                        fragments_remaining: fragment_count,
-                        fragment_bitmap: vec![0u32; bitmap_size],
-                        data: vec![0u8; total_length as usize],
-                        total_length,
-                        reliable_sequence_number: start_seq,
-                        created_at: self.service_time,
-                    }),
-                    fragment_count: 0,
-                });
-            channel.incoming_unreliable_commands.len() - 1
+                .push_back(new_cmd);
+            peer.channels[channel_id as usize]
+                .incoming_unreliable_commands
+                .len()
+                - 1
         };
 
-        let cmd = &mut channel.incoming_unreliable_commands[cmd_idx];
+        let cmd = &mut peer.channels[channel_id as usize].incoming_unreliable_commands[cmd_idx];
         let fragment = cmd.fragment.as_mut().unwrap();
 
         let bitmap_idx = (fragment_number / 32) as usize;
@@ -1494,7 +1627,13 @@ impl Host {
 
         if fragment.fragments_remaining == 0 {
             let reassembled_data = fragment.data.clone();
-            channel.incoming_unreliable_commands.remove(cmd_idx);
+            let old_cmd = peer.channels[channel_id as usize]
+                .incoming_unreliable_commands
+                .remove(cmd_idx)
+                .unwrap();
+            peer.total_waiting_data = peer
+                .total_waiting_data
+                .saturating_sub(incoming_command_bytes(&old_cmd));
 
             let packet = Packet::new(&reassembled_data, PacketMode::UnreliableFragment);
             self.queue_receive_event(peer_idx, channel_id, packet);
@@ -1542,13 +1681,38 @@ impl Host {
         Ok(())
     }
 
-    /// Queue a receive event for dispatch.
-    fn queue_receive_event(&mut self, peer_idx: usize, channel_id: u8, packet: Packet) {
+    /// Peer-wide ceiling that leaves room for one in-order gap-filler packet or
+    /// fragment even when out-of-order buffers are full, preventing both
+    /// channel deadlock and multi-channel fragment amplification.
+    fn in_order_waiting_limit(&self) -> usize {
+        let max_bitmap = self.maximum_packet_size.div_ceil(32).saturating_mul(4);
+        self.maximum_waiting_data
+            .saturating_add(self.maximum_packet_size)
+            .saturating_add(INCOMING_ENTRY_OVERHEAD)
+            .saturating_add(max_bitmap)
+    }
+
+    /// Push a receive event unconditionally (caller already checked limits) and
+    /// account for its bytes on the peer.
+    fn push_receive_event(&mut self, peer_idx: usize, channel_id: u8, packet: Packet) {
+        let bytes = INCOMING_ENTRY_OVERHEAD.saturating_add(packet.len());
+        self.peers[peer_idx].pending_event_bytes =
+            self.peers[peer_idx].pending_event_bytes.saturating_add(bytes);
         self.pending_events.push_back(Event::Receive {
             peer_id: PeerId(peer_idx),
             channel_id,
             packet,
         });
+    }
+
+    /// Queue an unreliable/unsequenced receive event for dispatch, enforcing
+    /// `maximum_waiting_data` in O(1).
+    fn queue_receive_event(&mut self, peer_idx: usize, channel_id: u8, packet: Packet) {
+        let needed = INCOMING_ENTRY_OVERHEAD.saturating_add(packet.len());
+        if self.peers[peer_idx].waiting_bytes().saturating_add(needed) > self.maximum_waiting_data {
+            return;
+        }
+        self.push_receive_event(peer_idx, channel_id, packet);
     }
 
     /// Dispatch queued events. Returns the first available event.
@@ -1595,8 +1759,18 @@ impl Host {
         }
 
         // Then check pending events (receives etc.)
-        if !self.pending_events.is_empty() {
-            return Some(self.pending_events.pop_front().unwrap());
+        if let Some(event) = self.pending_events.pop_front() {
+            if let Event::Receive {
+                peer_id,
+                ref packet,
+                ..
+            } = event
+                && let Some(peer) = self.peers.get_mut(peer_id.0)
+            {
+                let bytes = INCOMING_ENTRY_OVERHEAD.saturating_add(packet.len());
+                peer.pending_event_bytes = peer.pending_event_bytes.saturating_sub(bytes);
+            }
+            return Some(event);
         }
 
         None
@@ -1752,16 +1926,22 @@ impl Host {
             // are retransmitted.
             const UNRELIABLE_FRAGMENT_TIMEOUT: u32 = 30_000;
             let peer = &mut self.peers[i];
+            let mut freed = 0usize;
             for channel in &mut peer.channels {
                 channel.incoming_unreliable_commands.retain(|cmd| {
-                    if let Some(ref frag) = cmd.fragment {
+                    let keep = if let Some(ref frag) = cmd.fragment {
                         time::time_difference(service_time, frag.created_at)
                             < UNRELIABLE_FRAGMENT_TIMEOUT
                     } else {
                         true
+                    };
+                    if !keep {
+                        freed = freed.saturating_add(incoming_command_bytes(cmd));
                     }
+                    keep
                 });
             }
+            peer.total_waiting_data = peer.total_waiting_data.saturating_sub(freed);
 
             // Check for disconnect_later: if no more outgoing commands, disconnect.
             let peer = &self.peers[i];
@@ -2026,6 +2206,24 @@ impl Host {
     }
 }
 
+/// Fixed accounting overhead charged per queued `IncomingCommand` or
+/// `Event::Receive` so zero-length packets cannot bypass `maximum_waiting_data`
+/// or grow channel queues unboundedly.
+const INCOMING_ENTRY_OVERHEAD: usize = 256;
+
+/// Accounted byte footprint of one queued `IncomingCommand`.
+fn incoming_command_bytes(cmd: &IncomingCommand) -> usize {
+    let frag = cmd.fragment.as_ref().map_or(0, |f| {
+        f.data
+            .len()
+            .saturating_add(f.fragment_bitmap.len().saturating_mul(4))
+    });
+    let pkt = cmd.packet.as_ref().map_or(0, Packet::len);
+    INCOMING_ENTRY_OVERHEAD
+        .saturating_add(frag)
+        .saturating_add(pkt)
+}
+
 /// Generate a random seed.
 fn rand_seed() -> u32 {
     use std::time::SystemTime;
@@ -2033,4 +2231,268 @@ fn rand_seed() -> u32 {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u32
+}
+
+#[cfg(test)]
+mod waiting_data_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn out_of_order_completed_fragments_respect_maximum_waiting_data() {
+        let mut host = Host::new(HostConfig {
+            address: Some("127.0.0.1:0".parse().expect("valid addr")),
+            peer_count: 1,
+            channel_limit: 2,
+            ..Default::default()
+        })
+        .expect("host");
+        host.set_maximum_packet_size(128 * 1024);
+        host.set_maximum_waiting_data(256 * 1024);
+
+        host.peers[0].state = PeerState::Connected;
+        host.peers[0].setup_channels(2);
+
+        // Send 32 out-of-order 1-fragment packets of 128 KiB (withholding seq 1).
+        // Only the first fits within 256 KiB; subsequent ones are rejected without ACK.
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        for seq in 2u16..34 {
+            let hdr = CommandHeader {
+                command: protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
+                channel_id: 0,
+                reliable_sequence_number: seq,
+            };
+            if host
+                .handle_send_fragment(0, &hdr, seq, 1, 0, 128 * 1024, 0, &[])
+                .expect("handle fragment")
+            {
+                accepted += 1;
+            } else {
+                rejected += 1;
+            }
+        }
+        assert_eq!(accepted, 1);
+        assert_eq!(rejected, 31);
+
+        // Duplicate start_seq for an already-completed buffered packet is re-ACKed
+        // without allocating a second buffer.
+        let dup = CommandHeader {
+            command: protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
+            channel_id: 0,
+            reliable_sequence_number: 2,
+        };
+        assert!(
+            host.handle_send_fragment(0, &dup, 2, 1, 0, 128 * 1024, 0, &[])
+                .expect("handle dup")
+        );
+
+        let buffered = host.peers[0].waiting_bytes();
+        assert!(
+            buffered <= 256 * 1024,
+            "buffered bytes {buffered} exceeded 256 KiB cap"
+        );
+        assert_eq!(host.peers[0].channels[0].incoming_reliable_commands.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reordered_incomplete_fragment_survives_dispatch_buffered_reliable() {
+        let mut host = Host::new(HostConfig {
+            address: Some("127.0.0.1:0".parse().expect("valid addr")),
+            peer_count: 1,
+            channel_limit: 2,
+            ..Default::default()
+        })
+        .expect("host");
+        host.peers[0].state = PeerState::Connected;
+        host.peers[0].setup_channels(2);
+
+        // Fragment 0 of a 2-fragment packet at start_seq = 2 arrives before seq = 1.
+        let frag0 = CommandHeader {
+            command: protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
+            channel_id: 0,
+            reliable_sequence_number: 2,
+        };
+        assert!(
+            host.handle_send_fragment(0, &frag0, 2, 2, 0, 8, 0, &[1, 2, 3, 4])
+                .expect("frag0")
+        );
+
+        // In-order packet seq = 1 arrives and triggers dispatch_buffered_reliable.
+        // The incomplete fragment at seq = 2 must NOT be removed.
+        let seq1 = CommandHeader {
+            command: protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE,
+            channel_id: 0,
+            reliable_sequence_number: 1,
+        };
+        assert!(host.handle_send_reliable(0, &seq1, vec![9, 9]).expect("seq1"));
+        assert_eq!(host.pending_events.len(), 1);
+        assert_eq!(host.peers[0].channels[0].incoming_reliable_commands.len(), 1);
+        assert_eq!(
+            host.peers[0].channels[0].incoming_reliable_sequence_number,
+            1
+        );
+
+        // Fragment 1 of seq = 2 arrives and completes the reassembly.
+        let frag1 = CommandHeader {
+            command: protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
+            channel_id: 0,
+            reliable_sequence_number: 3,
+        };
+        assert!(
+            host.handle_send_fragment(0, &frag1, 2, 2, 1, 8, 4, &[5, 6, 7, 8])
+                .expect("frag1")
+        );
+        assert_eq!(host.pending_events.len(), 2);
+        assert_eq!(
+            host.peers[0].channels[0].incoming_reliable_sequence_number,
+            3
+        );
+        match host.pending_events.pop_back().expect("reassembled event") {
+            Event::Receive { packet, .. } => assert_eq!(packet.data(), &[1, 2, 3, 4, 5, 6, 7, 8]),
+            other => panic!("expected Receive, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_length_out_of_order_packets_respect_cap_and_gap_filler_still_delivers() {
+        let mut host = Host::new(HostConfig {
+            address: Some("127.0.0.1:0".parse().expect("valid addr")),
+            peer_count: 1,
+            channel_limit: 2,
+            ..Default::default()
+        })
+        .expect("host");
+        host.set_maximum_packet_size(128 * 1024);
+        host.set_maximum_waiting_data(4096);
+        host.peers[0].state = PeerState::Connected;
+        host.peers[0].setup_channels(2);
+
+        // Fill out-of-order buffer with zero-length packets (seq = 2..=100).
+        let mut accepted = 0usize;
+        for seq in 2u16..=100 {
+            let hdr = CommandHeader {
+                command: protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE,
+                channel_id: 0,
+                reliable_sequence_number: seq,
+            };
+            if host.handle_send_reliable(0, &hdr, Vec::new()).expect("reliable") {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 4096 / INCOMING_ENTRY_OVERHEAD);
+        assert!(host.peers[0].waiting_bytes() <= 4096);
+
+        // Even with out-of-order buffer full, in-order gap-filler seq = 1 must
+        // still be accepted and drain the buffered packets.
+        let seq1 = CommandHeader {
+            command: protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE,
+            channel_id: 0,
+            reliable_sequence_number: 1,
+        };
+        assert!(
+            host.handle_send_reliable(0, &seq1, vec![42])
+                .expect("gap filler")
+        );
+        assert_eq!(host.pending_events.len(), accepted + 1);
+        // Draining via dispatch_incoming_commands decrements pending_event_bytes back to 0.
+        while host.dispatch_incoming_commands().is_some() {}
+        assert_eq!(host.peers[0].waiting_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn already_delivered_reliable_and_multifragment_packets_are_re_acked() {
+        let mut host = Host::new(HostConfig {
+            address: Some("127.0.0.1:0".parse().expect("valid addr")),
+            peer_count: 1,
+            channel_limit: 2,
+            ..Default::default()
+        })
+        .expect("host");
+        host.peers[0].state = PeerState::Connected;
+        host.peers[0].setup_channels(2);
+
+        // Deliver pipelined reliable packets seq 1 and seq 2.
+        for seq in 1u16..=2 {
+            let hdr = CommandHeader {
+                command: protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE,
+                channel_id: 0,
+                reliable_sequence_number: seq,
+            };
+            assert!(host.handle_send_reliable(0, &hdr, vec![seq as u8]).expect("seq"));
+        }
+        // Lost ACK for seq 1: retransmission must still return Ok(true) to re-ACK.
+        let retrans1 = CommandHeader {
+            command: protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE,
+            channel_id: 0,
+            reliable_sequence_number: 1,
+        };
+        assert!(host.handle_send_reliable(0, &retrans1, vec![1]).expect("retrans1"));
+        // Future out-of-window packet must still be rejected without ACK.
+        let future_oow = CommandHeader {
+            command: protocol::COMMAND_SEND_RELIABLE | COMMAND_FLAG_ACKNOWLEDGE,
+            channel_id: 0,
+            reliable_sequence_number: 2 + crate::channel::PEER_RELIABLE_WINDOW_SIZE,
+        };
+        assert!(!host.handle_send_reliable(0, &future_oow, vec![0]).expect("oow"));
+
+        // Deliver a 2-fragment packet at start_seq = 3 (advances incoming seq to 4).
+        let f0 = CommandHeader {
+            command: protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
+            channel_id: 0,
+            reliable_sequence_number: 3,
+        };
+        let f1 = CommandHeader {
+            command: protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
+            channel_id: 0,
+            reliable_sequence_number: 4,
+        };
+        assert!(host.handle_send_fragment(0, &f0, 3, 2, 0, 8, 0, &[1, 2, 3, 4]).expect("f0"));
+        assert!(host.handle_send_fragment(0, &f1, 3, 2, 1, 8, 4, &[5, 6, 7, 8]).expect("f1"));
+        assert_eq!(host.peers[0].channels[0].incoming_reliable_sequence_number, 4);
+
+        // Retransmission of either fragment after completion has start_seq = 3 < 4
+        // and must still return Ok(true) so the sender receives its lost ACK.
+        assert!(host.handle_send_fragment(0, &f1, 3, 2, 1, 8, 4, &[5, 6, 7, 8]).expect("retrans f1"));
+    }
+
+    #[tokio::test]
+    async fn multi_channel_in_order_incomplete_fragments_respect_peer_ceiling() {
+        let mut host = Host::new(HostConfig {
+            address: Some("127.0.0.1:0".parse().expect("valid addr")),
+            peer_count: 1,
+            channel_limit: 48,
+            ..Default::default()
+        })
+        .expect("host");
+        host.set_maximum_packet_size(128 * 1024);
+        host.set_maximum_waiting_data(256 * 1024);
+        host.peers[0].state = PeerState::Connected;
+        host.peers[0].setup_channels(48);
+
+        // Fill out-of-order buffers up to maximum_waiting_data.
+        let ooo = CommandHeader {
+            command: protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
+            channel_id: 0,
+            reliable_sequence_number: 2,
+        };
+        assert!(host.handle_send_fragment(0, &ooo, 2, 1, 0, 128 * 1024, 0, &[]).expect("ooo"));
+
+        // Attempt to pin 128 KiB incomplete in-order fragments across all 48 channels.
+        let mut in_order_accepted = 0usize;
+        for ch in 0u8..48 {
+            let hdr = CommandHeader {
+                command: protocol::COMMAND_SEND_FRAGMENT | COMMAND_FLAG_ACKNOWLEDGE,
+                channel_id: ch,
+                reliable_sequence_number: 1,
+            };
+            if host
+                .handle_send_fragment(0, &hdr, 1, 2, 0, 128 * 1024, 0, &[])
+                .expect("in-order frag")
+            {
+                in_order_accepted += 1;
+            }
+        }
+        assert!(in_order_accepted <= 2);
+        assert!(host.peers[0].waiting_bytes() <= host.in_order_waiting_limit());
+    }
 }
